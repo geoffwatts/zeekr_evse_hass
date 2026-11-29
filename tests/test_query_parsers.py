@@ -55,8 +55,11 @@ def test_wifi_status_raedian_layout():
     # 02 'SSID' 0A 'password' 03 - format byte first, trailing control byte
     data = b"\x02MyNet\x0apassword\x03"
     r = protocol.parse_wifi_status(data)
-    assert r["wifi_status"] == "Connected"
-    assert r["wifi_status_code"] == 0
+    # 0xE4 is a config echo, not a link state: a valid blob reports config
+    # validity, never "Connected".
+    assert r["wifi_config_valid"] is True
+    assert "wifi_status" not in r
+    assert "wifi_status_code" not in r
     assert r["wifi_response_type"] == "0x02"
     assert r["password"] == "password"
 
@@ -64,7 +67,8 @@ def test_wifi_status_raedian_layout():
 def test_wifi_status_zeekr_layout():
     data = b"\xc0\x02MyNet\npassword\x01"
     r = protocol.parse_wifi_status(data)
-    assert r["wifi_status"] == "Connected"
+    assert r["wifi_config_valid"] is True
+    assert "wifi_status" not in r
     assert r["wifi_data_format"] == 2
     assert r["password"] == "password"
     # Characterisation of current behaviour: the body is taken from byte 1, so
@@ -74,8 +78,9 @@ def test_wifi_status_zeekr_layout():
 
 def test_wifi_status_unknown_format():
     r = protocol.parse_wifi_status(b"\x11\x22abc")
-    assert r["wifi_status"].startswith("Unknown data format: 0x22")
-    assert r["wifi_status_code"] == 0x22
+    assert r["wifi_config_valid"] is False
+    assert r["wifi_config_format_error"].startswith("Unknown data format: 0x22")
+    assert "wifi_status" not in r
     assert r["ssid_or_value"] == "\x22abc"
 
 
