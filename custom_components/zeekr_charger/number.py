@@ -47,7 +47,7 @@ class ZeekrChargerCurrentLimitNumber(ZeekrChargerNumber):
 
     _attr_name = "Charge Rate"
     _attr_native_unit_of_measurement = UnitOfElectricCurrent.AMPERE
-    _attr_mode = NumberMode.BOX
+    _attr_mode = NumberMode.SLIDER
     _attr_native_step = 1
     _attr_icon = "mdi:lightning-bolt"
     _attr_entity_category = EntityCategory.CONFIG
@@ -65,6 +65,10 @@ class ZeekrChargerCurrentLimitNumber(ZeekrChargerNumber):
         grid_capacity = current_config.get("grid_capacity_a")
         
         if grid_capacity is not None and grid_capacity > 0:
+            # Never offer more than the charger itself is rated for
+            max_capacity = self.coordinator.data.get("power_status", {}).get("max_current_capacity")
+            if max_capacity:
+                return float(min(grid_capacity, max_capacity))
             return float(grid_capacity)
         
         # Fallback to power_status max_current_capacity if grid_capacity not available

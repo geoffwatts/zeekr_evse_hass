@@ -321,40 +321,49 @@ class ZeekrChargerWifiStatusSensor(ZeekrChargerBaseSensor):
 
     @property
     def native_value(self) -> str | None:
-        """Return the WiFi status with error code mapping."""
-        # Check for network status response (0xD3) with error codes
-        # This would come from CheckNetworkStatusResponse in the Android app
+        """Return the WiFi status.
+
+        Priority:
+        1. ``wifi_function_enable == 0`` (0xC7) -> "Disabled". The module being
+           off overrides any stale config or network blob the charger still
+           holds, so a disabled radio never reads as connected.
+        2. Network result codes from the 0xD3 status -> mapped description
+           (e.g. "Success", "WiFi Module Not Found").
+        3. ``wifi_function_enable == 1`` -> "Enabled" (on, but no link detail).
+        4. "Unknown".
+
+        The 0xE4 response is only a config echo (SSID/password/format) and is
+        deliberately NOT treated as a connectivity indicator here.
+        """
+        wifi_config = self.coordinator.data.get("wifi_config", {})
+        wifi_function_enable = wifi_config.get("wifi_function_enable")
+
+        # 1. Module explicitly disabled wins outright.
+        if isinstance(wifi_function_enable, int) and wifi_function_enable == 0:
+            return "Disabled"
+
         wifi_status = self.coordinator.data.get("wifi_status", {})
-        
-        # Look for network status error codes
+
+        # 2. Real link state from the 0xD3 network status.
         network_status = wifi_status.get("network_status")
         if network_status is not None:
             if isinstance(network_status, int):
                 return self._get_wifi_error_description(network_status)
             return str(network_status)
-        
-        # Check for result detail codes (from CheckNetworkStatusResponse)
+
         result_detail = wifi_status.get("result_detail")
         if result_detail is not None:
             if isinstance(result_detail, int):
                 return self._get_wifi_error_description(result_detail)
             return str(result_detail)
-        
-        # Check for basic WiFi status
-        status = wifi_status.get("wifi_status")
-        if status is not None:
-            if isinstance(status, int):
-                return self._get_wifi_error_description(status)
-            return str(status)
-        
-        # Fallback to basic connection status
-        wifi_config = self.coordinator.data.get("wifi_config", {})
-        wifi_function_enable = wifi_config.get("wifi_function_enable")
+
+        # 3. Enabled, but nothing yet from the network status.
         if wifi_function_enable is not None:
             if isinstance(wifi_function_enable, int):
                 return "Enabled" if wifi_function_enable == 1 else "Disabled"
             return str(wifi_function_enable)
-        
+
+        # 4. Nothing to go on.
         return "Unknown"
 
 
