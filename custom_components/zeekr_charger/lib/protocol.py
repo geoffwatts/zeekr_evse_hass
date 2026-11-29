@@ -6,6 +6,7 @@ Only includes the methods and definitions actually needed.
 from __future__ import annotations
 
 import json
+import logging
 import struct
 import time
 from dataclasses import dataclass
@@ -13,6 +14,7 @@ from enum import IntEnum
 from typing import Any, Dict, List, Optional, Tuple
 
 from Crypto.Cipher import DES
+_LOGGER = logging.getLogger(__name__)
 
 
 # ============== BLE Characteristics ==============
@@ -218,13 +220,44 @@ class B5Telemetry:
 
 
 # ============== Frame Building ==============
-def build_header(payload_len: int) -> bytes:
-    """Build a 5-byte header for frames."""
+def _hex(data: bytes | bytearray | None) -> str:
+    return "" if not data else data.hex(" ")
+
+
+def build_header(
+    payload_len: int,
+    b0: int = 0x00,
+    b1: int = 0x00,
+    b4: int = 0x00,
+) -> bytes:
+    """Build a 5-byte header for frames.
+
+    Current working model:
+    - byte 0: sequence / reserved
+    - byte 1: flags / control
+    - byte 2: payload length low
+    - byte 3: payload length high
+    - byte 4: port / reserved
+
+    We keep this flexible because the Zeekr app appears to send richer
+    headers than the original all-zero implementation.
+    """
     if payload_len < 0:
         payload_len = 0
     lo = payload_len & 0xFF
     hi = (payload_len >> 8) & 0xFF
-    return bytes([0x00, 0x00, lo, hi, 0x00])
+    return bytes([
+        b0 & 0xFF,
+        b1 & 0xFF,
+        lo,
+        hi,
+        b4 & 0xFF,
+    ])
+
+
+# Header bytes the Zeekr app puts on every session request (Nora framing only).
+SESSION_HEADER_FLAGS = 0x1B
+SESSION_HEADER_PORT = 0x01
 
 
 def _compute_checksum(prefix: bytes, token: bytes, payload: bytes) -> int:
@@ -250,17 +283,60 @@ def pack_frame_request(op: int, token: bytes, payload: bytes = b"", header: Opti
     frame.append(0xFE)  # SOF
     frame.append(op & 0xFF)  # Opcode
     frame.extend(h)  # Header
-    
+
     # Placeholder checksum
     frame.append(0x00)
     frame.extend(token)  # Token
     frame.extend(payload)  # Payload
-    
+
     # Compute and set checksum
     checksum = _compute_checksum(frame[:7], token, payload)
     frame[7] = checksum
-    
-    return bytes(frame)
+
+    packed = bytes(frame)
+
+    _LOGGER.debug(
+        "PACK opcode=0x%02X header=[%s] checksum=0x%02X token=[%s] payload=[%s] frame=[%s]",
+        op & 0xFF,
+        _hex(h),
+        checksum,
+        _hex(token),
+        _hex(payload),
+        _hex(packed),
+    )
+
+    return packed
+
+
+# ============== Nora framing ==============
+# Models whose firmware needs the app-style framing below. Matched against the
+# "model_number" the charger reports in its 0xC1 basic-info reply.
+NORA_MODELS = frozenset({"nora"})
+
+
+def is_nora_model(model: Any) -> bool:
+    """Return True if the reported model needs Nora framing."""
+    return str(model or "").strip().lower() in NORA_MODELS
+
+
+def apply_nora_framing(frame: bytes) -> bytes:
+    """Rewrite a standard request frame the way Zeekr Nora firmware expects.
+
+    Observed on a Nora (serial EC140F3A, software V1.1.0), 2026-11-28:
+    - requests with an empty payload (0xB5, 0xA9, 0xE0, 0xE6, 0xB4, 0xB6) are
+      silently ignored; the app sends a port byte instead (0x00 for stop);
+    - the app's header carries H1=0x1B and H4=port.
+    The identity frame (0xFE) and non-request frames are returned unchanged.
+    """
+    if len(frame) < 16 or frame[0] != 0xFE or frame[1] == OPC.IDENTITY_AUTH:
+        return frame
+    op = frame[1]
+    token = frame[8:16]
+    payload = frame[16:]
+    if not payload:
+        payload = b"\x00" if op == OPC.STOP_CHARGE_CMD else bytes([SESSION_HEADER_PORT])
+    header = build_header(len(payload), b1=SESSION_HEADER_FLAGS, b4=SESSION_HEADER_PORT)
+    return pack_frame_request(op, token, payload, header=header)
 
 
 # ============== Frame Parsing ==============
@@ -271,6 +347,8 @@ def parse_frame(data: bytes) -> Any:
 
     sof = data[0]
     op = data[1]
+    
+    _LOGGER.debug("PARSE raw=[%s]", _hex(data))
 
     if sof == 0xAA:  # Response frame
         # Frame structure: AA | OPC | H0 H1 H2 H3 H4 | CHK | T0..T7 | PAYLOAD | TAIL
@@ -316,11 +394,19 @@ def parse_frame(data: bytes) -> Any:
         return ParsedFrame()
 
     elif sof == 0xFE:  # Request frame
-        if len(data) < 10:
+        if len(data) < 16:
             raise ValueError("FE frame too short")
-        header = data[2:8]
-        token = data[-8:]
-        payload = data[8:-8] if len(data) > 16 else b""
+
+        # FE frame structure:
+        # FE | OPC | H0 H1 H2 H3 H4 | CHK | T0..T7 | PAYLOAD
+        header = data[2:7]
+        payload_len = header[2] | (header[3] << 8)
+        checksum_byte = data[7]
+        token = data[8:16]
+        payload = data[16:16 + payload_len]
+
+        if len(payload) != payload_len:
+            raise ValueError("FE frame payload incomplete")
 
         class ParsedFrame:
             def __init__(self):
@@ -328,6 +414,7 @@ def parse_frame(data: bytes) -> Any:
                 self.opcode = op
                 self.header = header
                 self.status = None
+                self.checksum = checksum_byte
                 self.token = token
                 self.payload = payload
                 self.tail = b""
@@ -423,7 +510,7 @@ def cmd_set_current_limit(token: bytes, port: int, amps: int) -> bytes:
 
 
 def cmd_auth_charge(token: bytes) -> bytes:
-    """Build an authorize charge command."""
+    """Build an authorize/start charge command."""
     return pack_frame_request(OPC.AUTH_CHARGE_CMD, token, b"")
 
 
@@ -546,15 +633,41 @@ def parse_b5_telemetry(payload: bytes) -> Optional[B5Telemetry]:
     )
 
 
-def parse_heartbeat_state(payload: bytes, last_heartbeat_time: float = 0.0) -> HeartbeatState:
-    """Parse heartbeat payload to extract car connection and charging state."""
-    import time
+def parse_heartbeat_state(
+    payload: bytes,
+    last_heartbeat_time: float = 0.0,
+    previous: Optional[HeartbeatState] = None,
+) -> HeartbeatState:
+    """Parse heartbeat payload to extract car connection and charging state.
+
+    Some B5 replies carry no plug/charge state at all: the 01 01 01 keep-alive,
+    two-byte replies with a status code of 0x80 or higher, and single-byte
+    replies. Earlier versions returned a blank HeartbeatState for these, which
+    reported the car as unplugged (and ended charging-session tracking) every
+    time one arrived, so "Car Connected" and "Charging" flickered off.
+
+    Pass the last parsed state as ``previous`` and these frames keep its
+    car_connected / charging / state / port values instead. Without
+    ``previous`` the old behaviour (blank state) is unchanged.
+    """
     current_time = time.time()
     state_info = HeartbeatState(timestamp=current_time)
     
     # Calculate seconds since last heartbeat
     if last_heartbeat_time > 0:
         state_info.seconds_ago = current_time - last_heartbeat_time
+
+    def carry_forward() -> HeartbeatState:
+        """Keep the last known plug/charge state for frames that carry none."""
+        if previous is not None:
+            state_info.car_connected = previous.car_connected
+            state_info.charging = previous.charging
+            state_info.state = previous.state
+            state_info.port = previous.port
+        return state_info
+
+    if len(payload) == 0:
+        return carry_forward()
     
     # Log heartbeat state changes (not every heartbeat)
     
@@ -573,7 +686,7 @@ def parse_heartbeat_state(payload: bytes, last_heartbeat_time: float = 0.0) -> H
             # Ignore non-standard formats like the Android app does
             # Don't update any state fields - leave them as default values
             # (Android app also ignores these)
-            return state_info
+            return carry_forward()
         
         # Use centralized state mapping
         state_mapping = map_heartbeat_status_code(status_code)
@@ -588,8 +701,8 @@ def parse_heartbeat_state(payload: bytes, last_heartbeat_time: float = 0.0) -> H
             state_info.state = f"unknown_{status_code:02X}"
             
     elif len(payload) == 3 and payload == b"\x01\x01\x01":
-        # Keep-alive pattern
-        pass  # Keep-alive received
+        # Keep-alive pattern: no state information, keep the last known state
+        return carry_forward()
         
     elif len(payload) == 8 and map_heartbeat_status_code(payload[2]) is None:
         # End-of-session summary: [state][port][energy u16, 0.01 kWh][runtime u32, s].
@@ -649,12 +762,12 @@ def parse_heartbeat_state(payload: bytes, last_heartbeat_time: float = 0.0) -> H
     
     # Handle single byte responses (like 0x45)
     elif len(payload) == 1:
-        state = payload[0]
-        state_info.state = f"single_byte_{state:02X}"
-        # For single byte responses, we can't determine car connection status
-        state_info.car_connected = False
-        state_info.charging = False
-    
+        # Single-byte replies (e.g. 0x45) carry no plug/charge state:
+        # keep the last known state rather than reporting "unplugged".
+        if previous is None:
+            state_info.state = f"single_byte_{payload[0]:02X}"
+        return carry_forward()
+
     # Handle other payload lengths
     else:
         state_info.state = f"unknown_len_{len(payload)}"
@@ -969,11 +1082,19 @@ _PASSWORD_PADDING = bytes(range(0x10)).decode("latin-1")
 
 
 def parse_wifi_status(data: bytes) -> Dict[str, Any]:
-    """Parse the 0xE4 WiFi status response (binary, not JSON).
+    """Parse the 0xE4 WiFi response (binary, not JSON).
 
     Layout: ``[type][format][ssid]\n[password]``. Zeekr firmware sends
     ``C0/8E 02 ...``; Raedian sends only the format byte (``02 ssid 0A pwd 03``),
     so the format is accepted in either of the first two bytes.
+
+    Note: 0xE4 echoes the stored WiFi *config* (SSID/password/format), not the
+    live link state. A valid format byte only means a well-formed config blob is
+    present - it does NOT mean the radio is on or associated to an AP. Earlier
+    versions set ``wifi_status = "Connected"`` here, which produced a false
+    positive on chargers that still hold a factory config while WiFi is disabled.
+    Real connectivity is derived from the 0xD3 network status (``result_detail``)
+    and the ``wifi_function_enable`` flag in the 0xC7 config.
     """
     if len(data) < 2:
         return {}
@@ -988,11 +1109,12 @@ def parse_wifi_status(data: bytes) -> Dict[str, Any]:
         result["wifi_extra_hex"] = data[2:].hex()
 
     if second in _WIFI_VALID_FORMATS or first in _WIFI_VALID_FORMATS:
-        result["wifi_status"] = "Connected"
-        result["wifi_status_code"] = 0
+        result["wifi_config_valid"] = True
     else:
-        result["wifi_status"] = f"Unknown data format: 0x{second:02X} (expected 0x01, 0x02, or 0x68)"
-        result["wifi_status_code"] = second
+        result["wifi_config_valid"] = False
+        result["wifi_config_format_error"] = (
+            f"Unknown data format: 0x{second:02X} (expected 0x01, 0x02, or 0x68)"
+        )
 
     text = data[1:].decode("utf-8", errors="ignore")
     if "\n" in text:

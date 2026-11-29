@@ -3,7 +3,7 @@ Clean BLE Client for Zeekr Charger Communication
 
 For verbose BLE protocol logging (tx/rx chunks, opcodes, frame parsing details),
 set the ``custom_components.zeekr_charger`` logger to ``debug``. Raw hex frame
-dumps additionally need LOG_RAW_FRAMES = True below (they may contain secrets).
+dumps additionally need LOG_RAW_FRAMES = False below (they may contain secrets).
 """
 
 from __future__ import annotations
@@ -43,6 +43,8 @@ from .protocol import (
     parse_tlv_response,
     parse_b5_telemetry,
     pack_frame_request,
+    apply_nora_framing,
+    is_nora_model,
     TELEMETRY_LENGTHS,
     HeartbeatState,
     PowerStatus,
@@ -77,6 +79,9 @@ def log_hex_rx(data: bytes):
         _LOGGER.debug(f"[RX] {data.hex().upper()}")
 
 
+_TUPLE_REPLY_OPCODES = (0xE0, 0xA9, 0xC1, 0xC2, 0xC4, 0xC5, 0xC7, 0xC9)
+
+
 class ZeekrBleClient:
     """Clean BLE client for Zeekr charger communication."""
 
@@ -101,6 +106,19 @@ class ZeekrBleClient:
         self._session_energy_offset_kwh: Optional[float] = None
         self._notification_callbacks: list[Callable[[bytes], None]] = []
         self._frame_buffer: dict[int, bytearray] = {}
+        # Serialises frame + flush writes so concurrent senders (heartbeat loop,
+        # coordinator, buttons) can't interleave chunks.
+        self._send_lock = asyncio.Lock()
+        # Replies that arrived before anyone was waiting for them (the flush
+        # heartbeat can push a reply out before _wait_for_response registers).
+        self._early_replies: dict[int, tuple[float, Any]] = {}
+        self._last_sent: dict[int, float] = {}  # opcode -> time.monotonic() of last request
+        # Nora firmware needs app-style framing and a flush after every request.
+        # Decided per session from the model in the 0xC1 reply (see
+        # _detect_framing); until then we flush so the reply can arrive.
+        self._nora_framing = False
+        self._detecting_model = True
+        self.model: Optional[str] = None
         self._pending_responses: dict[int, asyncio.Future[bytes]] = {}
         self._last_heartbeat_state: HeartbeatState = HeartbeatState()
         self._last_telemetry: Optional[B5Telemetry] = None
@@ -189,6 +207,8 @@ class ZeekrBleClient:
 
         log_connection(f"Connected to charger at {device_address}")
         self._client = bleak_client
+        self._nora_framing = False
+        self._detecting_model = True
 
         if hasattr(bleak_client, "exchange_mtu"):
             try:
@@ -485,7 +505,11 @@ class ZeekrBleClient:
                 
                 # Parse heartbeat state with timestamp tracking
                 # The tail byte is frame-level metadata (ack/status), not part of heartbeat payload
-                self._last_heartbeat_state = parse_heartbeat_state(pf.payload, self._last_heartbeat_time)
+                # Pass the previous state so keep-alive / stateless replies don't
+                # flip "Car Connected" and "Charging" to off.
+                self._last_heartbeat_state = parse_heartbeat_state(
+                    pf.payload, self._last_heartbeat_time, self._last_heartbeat_state
+                )
                 self._last_heartbeat_time = self._last_heartbeat_state.timestamp
                 heartbeat_temperature = self._last_heartbeat_state.temperature_c
                 
@@ -562,10 +586,16 @@ class ZeekrBleClient:
                             _LOGGER.debug("Response for opcode 0x%02X: payload=%s", pf.opcode, pf.payload.hex())
                         future.set_result(pf.payload)
             else:
+                # Keep it briefly in case the caller is about to wait for it
+                if pf.opcode in _TUPLE_REPLY_OPCODES:
+                    early = (pf.payload, pf.tail)
+                else:
+                    early = pf.payload
+                self._early_replies[pf.opcode] = (time.monotonic(), early)
                 # Log unknown opcodes at warning level for better visibility
                 # 0xE4 (WiFi status) carries the WiFi password: log its length only
                 payload_repr = f"<{len(pf.payload)} bytes>" if pf.opcode == 0xE4 else pf.payload.hex()
-                _LOGGER.warning("Received unknown opcode 0x%02X (no pending response): payload=%s, status=0x%02X",
+                _LOGGER.debug("Received opcode 0x%02X with no pending response yet: payload=%s, status=0x%02X",
                                 pf.opcode, payload_repr, pf.status)
                 _LOGGER.debug("Unknown opcode 0x%02X details: token=%s, header=%s", 
                              pf.opcode, pf.token.hex(), pf.header.hex())
@@ -612,12 +642,43 @@ class ZeekrBleClient:
             return False
 
     async def _send_frame(self, frame: bytes) -> None:
-        """Send a frame to the charger."""
+        """Send a frame; on Nora firmware follow it with a heartbeat to flush the reply.
+
+        Zeekr Nora firmware holds the reply to a request until the next frame
+        starts arriving (captured 2026-11-28: every reply landed ~0.1 s after
+        the *following* TX, i.e. after our 5 s timeout, so every query timed
+        out and the sensors stayed "unknown"). Sending a heartbeat straight
+        after each request pushes the real reply out immediately. The
+        heartbeat's own reply is flushed by the next request and is handled
+        asynchronously by the 0xB5 handler, so nothing waits on it.
+
+        Other models get the standard frame only, except while the model is
+        still being detected right after connecting (identity + 0xC1).
+        """
         if not self._client or not self._client.is_connected:
             raise RuntimeError("Not connected to charger")
-        
+
+        flush_needed = self._nora_framing or self._detecting_model
+        if self._nora_framing:
+            frame = apply_nora_framing(frame)
+        async with self._send_lock:
+            self._last_sent[frame[1]] = time.monotonic()
+            await self._write_frame(frame)
+            if flush_needed:
+                # An empty-payload heartbeat: it starts a new frame (which
+                # releases the held reply) but the Nora ignores it, so it adds
+                # no reply of its own and any backlog drains instead of growing.
+                flush = pack_frame_request(
+                    0xB5, self._token or b"\x00" * 8, b"",
+                    header=bytes([0x00, 0x1B, 0x00, 0x00, 0x01]) if self._nora_framing else None,
+                )
+                await asyncio.sleep(0.05)
+                await self._write_frame(flush)
+
+    async def _write_frame(self, frame: bytes) -> None:
+        """Write one frame in 20-byte chunks."""
         log_hex_tx(frame)
-        
+
         try:
             # Send in chunks
             chunk_size = 20
@@ -637,6 +698,12 @@ class ZeekrBleClient:
 
     async def _wait_for_response(self, opcode: int, timeout: float = 5.0) -> bytes:
         """Wait for a response with the specified opcode."""
+        early = self._early_replies.pop(opcode, None)
+        # Only a reply that arrived after this opcode was last sent can be its
+        # answer; anything older is a late reply to an earlier request.
+        if early is not None and early[0] >= self._last_sent.get(opcode, 0.0) \
+                and time.monotonic() - early[0] < 3.0:
+            return early[1]
         future = asyncio.Future()
         self._pending_responses[opcode] = future
         
@@ -786,6 +853,23 @@ class ZeekrBleClient:
         return parse_network_status(data)
 
 
+    async def _detect_framing(self) -> None:
+        """Pick the framing for this session from the model in the 0xC1 reply."""
+        try:
+            info = await self.query_charger_basic_info() or {}
+            self.model = info.get("model_number") or info.get("charge_point_type")
+            self._nora_framing = is_nora_model(self.model)
+            _LOGGER.info(
+                "Charger model %s: using %s framing",
+                self.model or "unknown",
+                "Nora" if self._nora_framing else "standard",
+            )
+        except Exception as exc:
+            _LOGGER.warning("Model detection failed, using standard framing: %s", exc)
+            self._nora_framing = False
+        finally:
+            self._detecting_model = False
+
     async def _perform_initial_setup(self) -> None:
         """Perform initial setup after authentication (exactly like auth demo)."""
         try:
@@ -793,6 +877,8 @@ class ZeekrBleClient:
                 _LOGGER.debug("Performing initial setup following auth demo sequence...")
                 _LOGGER.debug("Sending time sync...")
             
+            await self._detect_framing()
+
             # Send time sync first (like auth demo) - it's important for session validity
             time_sync_success = await self.sync_time()
             if not time_sync_success:
