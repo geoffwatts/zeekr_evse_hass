@@ -1,0 +1,32 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "Zeekr-Ladestation einrichten",
+        "description": "Füge deine Zeekr-Ladestation zu Home Assistant hinzu",
+        "data": {
+          "serial": "Seriennummer",
+          "device_address": "BLE-MAC-Adresse des Geräts (optional)"
+        }
+      }
+    },
+    "error": {
+      "cannot_connect": "Verbindung zur Ladestation nicht möglich",
+      "invalid_auth": "Authentifizierung fehlgeschlagen",
+      "unknown": "Ein unbekannter Fehler ist aufgetreten."
+    },
+    "abort": {
+      "already_configured": "Diese Ladestation ist bereits eingerichtet"
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "Optionen für die Zeekr-Ladestation",
+        "data": {
+          "device_address": "Geräteadresse"
+        }
+      }
+    }
+  }
+}
